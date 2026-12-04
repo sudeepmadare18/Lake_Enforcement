@@ -1,7 +1,6 @@
 streamlit
 numpy
 pandas
-pillow
+matplotlib
 scipy
-scikit-learn
-fpdf2
+rasterio
