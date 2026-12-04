@@ -2,3 +2,6 @@ streamlit
 numpy
 pandas
 pillow
+scipy
+scikit-learn
+fpdf2
