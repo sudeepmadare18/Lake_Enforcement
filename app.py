@@ -1,115 +1,88 @@
-import io
 import numpy as np
-import pandas as pd
 import streamlit as st
-import matplotlib.pyplot as plt
-from scipy import ndimage
+from PIL import Image, ImageDraw
 
-st.set_page_config(page_title="Lake Encroachment Detector", layout="wide")
+st.set_page_config(page_title="Lake Encroachment Detector", page_icon="🌊", layout="wide")
 st.title("🌊 Lake Encroachment Detector")
-st.caption("Compare two satellite images using NDWI to find lost water area.")
+st.write("Upload an OLD and a NEW screenshot of the same lake. "
+         "The app finds the water in both and shows how much was lost.")
 
 
-def ndwi(green, nir):
-    green, nir = green.astype("float32"), nir.astype("float32")
-    return (green - nir) / (green + nir + 1e-9)
+# ---------- helper functions ----------
+def make_demo():
+    """Draws a fake lake (before) and the same lake with land filled in (after)."""
+    before = Image.new("RGB", (400, 300), (120, 150, 90))      # green land
+    ImageDraw.Draw(before).ellipse((50, 40, 350, 260), fill=(40, 90, 160))  # blue lake
+    after = before.copy()
+    d = ImageDraw.Draw(after)
+    d.ellipse((60, 110, 120, 170), fill=(120, 150, 90))         # filled spot 1
+    d.ellipse((260, 60, 320, 110), fill=(120, 150, 90))         # filled spot 2
+    return before, after
 
 
-def read_tif(file):
-    import rasterio
-    from rasterio.io import MemoryFile
-    with MemoryFile(file.read()) as mem:
-        with mem.open() as src:
-            g, n = src.read(1), src.read(2)
-            return g, n, abs(src.transform.a)
+def water_mask(img, hex_color, tolerance):
+    """True where pixel colour is close to the chosen water colour."""
+    target = np.array([int(hex_color[i:i + 2], 16) for i in (1, 3, 5)])
+    pixels = np.array(img.convert("RGB")).astype(int)
+    distance = np.sqrt(((pixels - target) ** 2).sum(axis=2))
+    return distance < tolerance
 
 
-def make_demo(size=300, seed=0):
-    rng = np.random.default_rng(seed)
-    y, x = np.ogrid[:size, :size]
-    lake = ((x - 150) ** 2 / 110**2 + (y - 150) ** 2 / 80**2) < 1
-    green_b = np.where(lake, 0.30, 0.10) + rng.normal(0, 0.01, (size, size))
-    nir_b = np.where(lake, 0.05, 0.35) + rng.normal(0, 0.01, (size, size))
-    green_a, nir_a = green_b.copy(), nir_b.copy()
-    for cx, cy, r in [(75, 150, 22), (200, 90, 15), (190, 215, 18)]:
-        fill = ((x - cx) ** 2 + (y - cy) ** 2) < r**2
-        green_a[fill & lake], nir_a[fill & lake] = 0.10, 0.35
-    return green_b, nir_b, green_a, nir_a, 10.0
-
-
-# ---------------- Sidebar ----------------
+# ---------- sidebar ----------
 st.sidebar.header("Settings")
-mode = st.sidebar.radio("Data source", ["Demo data", "Upload GeoTIFFs"])
-threshold = st.sidebar.slider("NDWI water threshold", -0.2, 0.5, 0.05, 0.01)
-min_ha = st.sidebar.number_input("Ignore changes smaller than (ha)", 0.0, 10.0, 0.1)
-pixel_m = st.sidebar.number_input("Pixel size (m)", 1.0, 100.0, 10.0)
+use_demo = st.sidebar.checkbox("Use demo images", value=True)
+water_color = st.sidebar.color_picker("Water colour of your lake", "#285AA0")
+tolerance = st.sidebar.slider("Colour tolerance", 10, 150, 60,
+                              help="Higher = more pixels counted as water")
+real_area = st.sidebar.number_input("Real lake area in hectares (optional)", 0.0, 100000.0, 0.0)
 
-if mode == "Demo data":
-    gb, nb, ga, na, px = make_demo()
+# ---------- get images ----------
+if use_demo:
+    old_img, new_img = make_demo()
+    water_color = "#285AA0"
 else:
-    f1 = st.file_uploader("BEFORE image (band1=Green, band2=NIR)", type=["tif", "tiff"])
-    f2 = st.file_uploader("AFTER image (same area & size)", type=["tif", "tiff"])
-    if not (f1 and f2):
-        st.info("Upload both images, or switch to Demo data.")
+    c1, c2 = st.columns(2)
+    f_old = c1.file_uploader("OLD image", type=["png", "jpg", "jpeg"])
+    f_new = c2.file_uploader("NEW image", type=["png", "jpg", "jpeg"])
+    if not (f_old and f_new):
+        st.info("Upload both images, or tick 'Use demo images' in the sidebar.")
         st.stop()
-    gb, nb, px = read_tif(f1)
-    ga, na, _ = read_tif(f2)
-    if gb.shape != ga.shape:
-        st.error("Images must have the same dimensions.")
-        st.stop()
-    pixel_m = px if px > 0.5 else pixel_m
+    old_img = Image.open(f_old).convert("RGB")
+    new_img = Image.open(f_new).convert("RGB").resize(old_img.size)
 
-# ---------------- Processing ----------------
-ndwi_b, ndwi_a = ndwi(gb, nb), ndwi(ga, na)
-water_b, water_a = ndwi_b >= threshold, ndwi_a >= threshold
-lost = water_b & ~water_a
-lost = ndimage.binary_opening(lost, structure=np.ones((3, 3)))
+# ---------- detection ----------
+water_old = water_mask(old_img, water_color, tolerance)
+water_new = water_mask(new_img, water_color, tolerance)
+lost = water_old & ~water_new            # was water, now not water
 
-ha_per_px = (pixel_m**2) / 10_000
-labels, n = ndimage.label(lost)
-rows = []
-for i in range(1, n + 1):
-    ys, xs = np.where(labels == i)
-    area = len(ys) * ha_per_px
-    if area >= min_ha:
-        rows.append({"id": i, "area_ha": round(area, 2),
-                     "centroid_x": int(xs.mean()), "centroid_y": int(ys.mean())})
-df = pd.DataFrame(rows)
-if not df.empty:
-    df["severity"] = pd.cut(df["area_ha"], [0, 1, 5, np.inf],
-                            labels=["Low", "Medium", "High"])
-    df = df.sort_values("area_ha", ascending=False).reset_index(drop=True)
-    keep = df["id"].tolist()
-    lost = np.isin(labels, keep)
+old_px, new_px, lost_px = water_old.sum(), water_new.sum(), lost.sum()
+lost_pct = lost_px / max(old_px, 1) * 100
+
+# red overlay on the new image
+result = np.array(new_img).copy()
+result[lost] = [255, 0, 0]
+
+# ---------- show results ----------
+col1, col2, col3 = st.columns(3)
+col1.image(old_img, caption="OLD image", use_container_width=True)
+col2.image(new_img, caption="NEW image", use_container_width=True)
+col3.image(result, caption="Red = lost water", use_container_width=True)
+
+st.subheader("Result")
+m1, m2, m3 = st.columns(3)
+m1.metric("Water pixels (old)", f"{old_px:,}")
+m2.metric("Water pixels (new)", f"{new_px:,}")
+m3.metric("Lake lost", f"{lost_pct:.1f}%")
+
+if real_area > 0:
+    st.metric("Estimated area lost (hectares)", f"{real_area * lost_pct / 100:.2f}")
+
+if lost_pct > 10:
+    st.error("⚠️ High loss: possible serious encroachment.")
+elif lost_pct > 2:
+    st.warning("Moderate loss: needs checking.")
 else:
-    lost = np.zeros_like(lost)
+    st.success("Little or no change detected.")
 
-# ---------------- Metrics ----------------
-area_b, area_a = water_b.sum() * ha_per_px, water_a.sum() * ha_per_px
-c1, c2, c3, c4 = st.columns(4)
-c1.metric("Water before (ha)", f"{area_b:.1f}")
-c2.metric("Water after (ha)", f"{area_a:.1f}", f"{area_a - area_b:.1f}")
-c3.metric("Loss %", f"{(area_b - area_a) / max(area_b, 1e-9) * 100:.1f}%")
-c4.metric("Hotspots", len(df))
-
-# ---------------- Maps ----------------
-fig, ax = plt.subplots(1, 3, figsize=(15, 5))
-ax[0].imshow(ndwi_b, cmap="Blues"); ax[0].set_title("NDWI - Before")
-ax[1].imshow(ndwi_a, cmap="Blues"); ax[1].set_title("NDWI - After")
-overlay = np.zeros((*lost.shape, 4))
-overlay[water_a] = [0.2, 0.5, 1, 0.6]
-overlay[lost] = [1, 0, 0, 0.9]
-ax[2].imshow(overlay); ax[2].set_title("Red = possible encroachment")
-for a in ax:
-    a.axis("off")
-st.pyplot(fig)
-
-# ---------------- Report ----------------
-st.subheader("Hotspot report")
-if df.empty:
-    st.success("No significant encroachment detected.")
-else:
-    st.dataframe(df, use_container_width=True)
-    st.download_button("Download CSV", df.to_csv(index=False), "encroachment_report.csv")
-
-st.warning("Satellite change is only an indicator. Verify with land records and field inspection.")
+st.caption("Note: this only shows possible encroachment. Seasonal water changes "
+           "and cloud or shadow can also cause differences. Verify on the ground.")
