@@ -1,448 +1,289 @@
 import time
 from datetime import datetime
 
-import cv2
 import numpy as np
 import pandas as pd
 import streamlit as st
-from PIL import Image
-from sklearn.ensemble import IsolationForest
+from PIL import Image, ImageFilter
 
-st.set_page_config(
-    page_title="Advanced AI Lake Enforcement System",
-    page_icon="🌊",
-    layout="wide"
-)
+st.set_page_config(page_title="AI Lake Enforcement System", page_icon="🌊", layout="wide")
 
-st.title("🌊 Advanced AI Lake Enforcement System")
-st.caption(
-    "Lake segmentation, pollution analysis, encroachment detection, "
-    "IoT anomaly detection, and enforcement workflow"
-)
+st.title("🌊 AI-Based Lake Enforcement System")
+st.caption("Detects pollution, floating waste, algae and encroachment from lake images "
+           "and supports authority verification and enforcement action.")
 
-if "alerts" not in st.session_state:
-    st.session_state.alerts = []
+for key in ["alerts", "cases"]:
+    if key not in st.session_state:
+        st.session_state[key] = []
 
-if "cases" not in st.session_state:
-    st.session_state.cases = []
-
-# ---------------- Sidebar ----------------
-st.sidebar.header("🏞️ Lake Profile")
-
-lake_name = st.sidebar.text_input("Lake Name", value="Sample Lake")
-location = st.sidebar.text_input("Location", value="Bengaluru, India")
-latitude = st.sidebar.number_input("Latitude", value=12.9716, format="%.4f")
-longitude = st.sidebar.number_input("Longitude", value=77.5946, format="%.4f")
-
-st.sidebar.markdown("---")
-st.sidebar.header("⚙️ AI Configuration")
-
-input_source = st.sidebar.selectbox(
-    "Monitoring Source",
-    ["Drone Image", "CCTV Camera", "Satellite Image"]
-)
-
-algae_threshold = st.sidebar.slider("Algae Threshold (%)", 1, 50, 10)
-waste_threshold = st.sidebar.slider("Waste Threshold (%)", 1, 50, 8)
-encroachment_threshold = st.sidebar.slider("Encroachment Threshold (%)", 1, 50, 10)
-
-st.sidebar.markdown("---")
-st.sidebar.header("📡 IoT Sensor Inputs")
-
-ph_value = st.sidebar.slider("pH Level", 0.0, 14.0, 7.2, 0.1)
-turbidity = st.sidebar.slider("Turbidity (NTU)", 0, 100, 25)
-dissolved_oxygen = st.sidebar.slider(
-    "Dissolved Oxygen (mg/L)", 0.0, 15.0, 6.5, 0.1
-)
-temperature = st.sidebar.slider("Temperature (°C)", 0.0, 50.0, 27.0, 0.5)
-water_level = st.sidebar.slider("Water Level (%)", 0, 100, 78)
-
-# ---------------- Functions ----------------
-def resize_image(image, max_size=900):
-    if max(image.size) > max_size:
-        image.thumbnail((max_size, max_size))
-    return image
+# ---------------- Helpers ----------------
+def load_image(file, max_size=800):
+    img = Image.open(file).convert("RGB")
+    img.thumbnail((max_size, max_size))
+    return img
 
 
-def extract_lake_mask(image):
-    img = np.array(image)
-    hsv = cv2.cvtColor(img, cv2.COLOR_RGB2HSV)
-
-    lower = np.array([35, 30, 30])
-    upper = np.array([95, 255, 255])
-
-    mask = cv2.inRange(hsv, lower, upper)
-
-    kernel = np.ones((7, 7), np.uint8)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
-
-    contours, _ = cv2.findContours(
-        mask,
-        cv2.RETR_EXTERNAL,
-        cv2.CHAIN_APPROX_SIMPLE
-    )
-
-    lake_mask = np.zeros_like(mask)
-
-    if contours:
-        largest_contour = max(contours, key=cv2.contourArea)
-        cv2.drawContours(
-            lake_mask,
-            [largest_contour],
-            -1,
-            255,
-            thickness=cv2.FILLED
-        )
-
-    return lake_mask
+def water_mask_from(img, whole_image=False):
+    arr = np.array(img)
+    if whole_image:
+        return np.ones(arr.shape[:2], dtype=bool)
+    hsv = np.array(img.convert("HSV")).astype(int)
+    h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    mask = (h >= 10) & (h <= 185) & (s >= 25) & (v >= 25)
+    if mask.mean() < 0.05:
+        mask = np.ones(arr.shape[:2], dtype=bool)
+    return mask
 
 
-def analyze_lake(image, lake_mask):
-    img = np.array(image)
-    lake_pixels = np.count_nonzero(lake_mask)
+def analyze(img, water):
+    arr = np.array(img)
+    hsv = np.array(img.convert("HSV")).astype(int)
+    h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    total = max(int(water.sum()), 1)
 
-    if lake_pixels == 0:
-        return {
-            "algae": 0.0,
-            "waste": 0.0,
-            "murky": 0.0,
-            "lake_area": 0
-        }
+    algae = water & (h >= 35) & (h <= 71) & (s >= 60)
+    murky = water & (h >= 10) & (h < 35) & (s >= 40) & (v >= 60)
 
-    r = img[:, :, 0].astype(int)
-    g = img[:, :, 1].astype(int)
-    b = img[:, :, 2].astype(int)
-    gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
-
-    algae_mask = (g > r + 20) & (g > b + 20) & (lake_mask > 0)
-    waste_mask = (gray < 70) & (lake_mask > 0)
-    murky_mask = (r > b + 25) & (g > b + 15) & (lake_mask > 0)
+    gray = img.convert("L")
+    blur = gray.filter(ImageFilter.GaussianBlur(radius=12))
+    diff = np.abs(np.array(gray).astype(int) - np.array(blur).astype(int))
+    floating = water & (diff > 35)
 
     return {
-        "algae": (np.sum(algae_mask) / lake_pixels) * 100,
-        "waste": (np.sum(waste_mask) / lake_pixels) * 100,
-        "murky": (np.sum(murky_mask) / lake_pixels) * 100,
-        "lake_area": lake_pixels
+        "water_pct": water.mean() * 100,
+        "algae_pct": algae.sum() / total * 100,
+        "murky_pct": murky.sum() / total * 100,
+        "float_pct": floating.sum() / total * 100,
+        "algae": algae, "murky": murky, "floating": floating,
+        "brightness": float(np.array(gray)[water].mean()) if water.any() else 0.0,
     }
 
 
-def detect_encroachment(reference_image, current_image):
-    reference_mask = extract_lake_mask(reference_image)
-    current_mask = extract_lake_mask(current_image)
-
-    reference_area = np.count_nonzero(reference_mask)
-    current_area = np.count_nonzero(current_mask)
-
-    if reference_area == 0:
-        return 0.0, False
-
-    reduction = ((reference_area - current_area) / reference_area) * 100
-    reduction = max(reduction, 0.0)
-
-    return reduction, reduction > 0
+def overlay(img, masks_colors):
+    arr = np.array(img).copy()
+    for mask, color in masks_colors:
+        arr[mask] = (0.4 * arr[mask] + 0.6 * np.array(color)).astype(np.uint8)
+    return arr
 
 
-def calculate_sensor_anomaly(ph, turbidity, dissolved_oxygen, temperature):
-    normal_data = np.array([
-        [7.2, 20, 7.5, 26],
-        [7.0, 25, 7.0, 27],
-        [7.4, 30, 6.8, 28],
-        [6.8, 35, 6.5, 29],
-        [7.1, 28, 7.2, 26]
-    ])
+def new_alert(tag, lake, source, violation, severity, value, action):
+    return {
+        "Alert ID": f"LK-{int(time.time())}-{tag}",
+        "Time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "Lake": lake, "Source": source, "Violation": violation,
+        "Severity": severity, "Evidence": value,
+        "Recommended Action": action, "Status": "Pending",
+    }
 
-    current_data = np.array([
-        [ph, turbidity, dissolved_oxygen, temperature]
-    ])
+# ---------------- Sidebar ----------------
+st.sidebar.header("🏞️ Lake Profile")
+lake_name = st.sidebar.text_input("Lake Name", "Sample Lake")
+location = st.sidebar.text_input("Location", "Bengaluru, India")
+latitude = st.sidebar.number_input("Latitude", value=12.9716, format="%.4f")
+longitude = st.sidebar.number_input("Longitude", value=77.5946, format="%.4f")
 
-    model = IsolationForest(
-        contamination=0.20,
-        random_state=42
-    )
+st.sidebar.header("⚙️ Detection Settings")
+source = st.sidebar.selectbox("Monitoring Source", ["Drone Image", "CCTV Camera", "Satellite Image"])
+whole_image = st.sidebar.checkbox("Treat whole image as water", value=False)
+algae_thr = st.sidebar.slider("Algae alert threshold (%)", 1, 50, 10)
+waste_thr = st.sidebar.slider("Floating-object threshold (%)", 1, 30, 3)
+murky_thr = st.sidebar.slider("Murky-water threshold (%)", 1, 80, 30)
+enc_thr = st.sidebar.slider("Encroachment threshold (%)", 1, 50, 10)
 
-    model.fit(normal_data)
-    anomaly_score = model.decision_function(current_data)[0]
+st.sidebar.header("📡 IoT Sensors (simulated)")
+ph = st.sidebar.slider("pH", 0.0, 14.0, 7.2, 0.1)
+turb = st.sidebar.slider("Turbidity (NTU)", 0, 100, 25)
+do = st.sidebar.slider("Dissolved Oxygen (mg/L)", 0.0, 15.0, 6.5, 0.1)
+temp = st.sidebar.slider("Temperature (°C)", 0.0, 50.0, 27.0, 0.5)
+level = st.sidebar.slider("Water Level (%)", 0, 100, 78)
 
-    return max(0.0, round((0.5 - anomaly_score) * 100, 1))
+# ---------------- Upload ----------------
+c1, c2 = st.columns(2)
+with c1:
+    current_file = st.file_uploader("📤 Upload CURRENT lake image", type=["jpg", "jpeg", "png"])
+with c2:
+    reference_file = st.file_uploader("🗺️ Upload REFERENCE image (optional, for encroachment)",
+                                      type=["jpg", "jpeg", "png"])
 
-# ---------------- Image Upload ----------------
-st.header("📤 Upload Lake Monitoring Images")
+if current_file is None:
+    st.info("Upload a lake image to start the analysis.")
+    st.stop()
 
-col_ref, col_current = st.columns(2)
+# ---------------- Analysis ----------------
+img = load_image(current_file)
+water = water_mask_from(img, whole_image)
+m = analyze(img, water)
 
-with col_ref:
-    reference_file = st.file_uploader(
-        "Reference Lake Image",
-        type=["jpg", "jpeg", "png"],
-        key="reference"
-    )
+enc_pct = 0.0
+ref_img = None
+lost_mask = None
+if reference_file is not None:
+    ref_img = load_image(reference_file)
+    ref_resized = ref_img.resize(img.size)
+    ref_water = water_mask_from(ref_resized, whole_image)
+    ref_area = ref_water.sum()
+    lost_mask = ref_water & ~water
+    if ref_area > 0:
+        enc_pct = max(0.0, (ref_water.sum() - water.sum()) / ref_area * 100)
 
-with col_current:
-    current_file = st.file_uploader(
-        "Current Lake Image",
-        type=["jpg", "jpeg", "png"],
-        key="current"
-    )
+# Sensor checks
+sensor_issues = []
+if ph < 6.5 or ph > 8.5:
+    sensor_issues.append(("Abnormal pH", "Medium", f"pH {ph} (normal 6.5-8.5)", "Validate sensor and inspect for discharge"))
+if turb > 50:
+    sensor_issues.append(("High Turbidity", "Medium", f"{turb} NTU (limit 50)", "Check sediment inflow / construction runoff"))
+if do < 4:
+    sensor_issues.append(("Low Dissolved Oxygen", "High", f"{do} mg/L (min 4)", "Check for sewage or organic pollution"))
+if temp > 35:
+    sensor_issues.append(("High Water Temperature", "Medium", f"{temp} °C", "Monitor algal growth risk"))
+if level < 30:
+    sensor_issues.append(("Low Water Level", "Medium", f"{level}%", "Check illegal drainage or extraction"))
 
-if current_file is not None:
+# Alerts
+alerts = []
+if m["algae_pct"] > algae_thr:
+    alerts.append(new_alert("ALG", lake_name, source, "Possible Algae Bloom", "High",
+                            f"{m['algae_pct']:.1f}% of water area green",
+                            "Collect water sample; trace sewage/nutrient inflow"))
+if m["float_pct"] > waste_thr:
+    alerts.append(new_alert("WST", lake_name, source, "Possible Floating Waste / Dumping", "High",
+                            f"{m['float_pct']:.1f}% of water area has floating-object candidates",
+                            "Verify on site; deploy cleanup; identify dumping source"))
+if m["murky_pct"] > murky_thr:
+    alerts.append(new_alert("MUD", lake_name, source, "Sediment / Muddy Discharge", "Medium",
+                            f"{m['murky_pct']:.1f}% muddy-colour water",
+                            "Inspect nearby construction and inlets"))
+if ref_img is not None and enc_pct > enc_thr:
+    alerts.append(new_alert("ENC", lake_name, "Change Detection", "Possible Encroachment", "High",
+                            f"{enc_pct:.1f}% water-area reduction vs reference",
+                            "Check land records; field survey; notify revenue/lake authority"))
+for i, (v, sev, val, act) in enumerate(sensor_issues):
+    alerts.append(new_alert(f"S{i}", lake_name, "IoT Sensor", v, sev, val, act))
+if not alerts:
+    alerts.append(new_alert("OK", lake_name, source, "No Major Violation Detected", "Low",
+                            "All indicators within thresholds", "Continue routine monitoring"))
 
-    current_image = resize_image(
-        Image.open(current_file).convert("RGB")
-    )
+# Risk score (weighted)
+sensor_score = min(len(sensor_issues) * 25, 100)
+risk = min(100.0, round(
+    0.30 * min(m["float_pct"] * 6, 100) +
+    0.25 * min(m["algae_pct"] * 3, 100) +
+    0.15 * min(m["murky_pct"] * 1.5, 100) +
+    0.20 * min(enc_pct * 3, 100) +
+    0.10 * sensor_score, 1))
+level_txt = "HIGH" if risk >= 60 else "MEDIUM" if risk >= 30 else "LOW"
 
-    current_array = np.array(current_image)
-    lake_mask = extract_lake_mask(current_image)
-    metrics = analyze_lake(current_image, lake_mask)
+# ---------------- Dashboard ----------------
+st.header("📊 Lake Monitoring Dashboard")
+a, b, c, d = st.columns(4)
+a.metric("Risk Score", f"{risk}/100", level_txt)
+b.metric("Algae Coverage", f"{m['algae_pct']:.1f}%")
+c.metric("Floating Objects", f"{m['float_pct']:.1f}%")
+d.metric("Active Alerts", len([x for x in alerts if x["Severity"] != "Low"]))
+e, f, g, h = st.columns(4)
+e.metric("Water Area in Image", f"{m['water_pct']:.1f}%")
+f.metric("Muddy Water", f"{m['murky_pct']:.1f}%")
+g.metric("Encroachment", f"{enc_pct:.1f}%" if ref_img is not None else "No reference")
+h.metric("Water Level", f"{level}%")
 
-    reference_image = None
-    encroachment_percent = 0.0
-    encroachment_detected = False
+tabs = st.tabs(["🔍 Image Analysis", "🏗️ Encroachment", "🚨 Alerts", "📡 Sensors",
+                "⚖️ Enforcement Workflow", "📄 Report & Map", "ℹ️ How It Works"])
 
-    if reference_file is not None:
-        reference_image = resize_image(
-            Image.open(reference_file).convert("RGB")
-        )
+with tabs[0]:
+    x, y, z = st.columns(3)
+    x.image(img, caption="Uploaded lake image", use_container_width=True)
+    y.image((water * 255).astype(np.uint8), caption="Estimated water region", use_container_width=True)
+    z.image(overlay(img, [(m["murky"], (150, 90, 30)), (m["algae"], (0, 255, 0)),
+                          (m["floating"], (255, 0, 0))]),
+            caption="Green = algae | Red = floating objects | Brown = muddy", use_container_width=True)
+    st.bar_chart(pd.DataFrame({"Indicator": ["Algae", "Floating objects", "Muddy water", "Encroachment"],
+                               "Percent": [m["algae_pct"], m["float_pct"], m["murky_pct"], enc_pct]}
+                              ).set_index("Indicator"))
 
-        encroachment_percent, encroachment_detected = detect_encroachment(
-            reference_image,
-            current_image
-        )
-
-    sensor_score = calculate_sensor_anomaly(
-        ph_value,
-        turbidity,
-        dissolved_oxygen,
-        temperature
-    )
-
-    # ---------------- Alerts ----------------
-    current_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    alerts = []
-
-    if metrics["algae"] > algae_threshold:
-        alerts.append({
-            "Alert ID": f"LK-{int(time.time())}-A",
-            "Time": current_time,
-            "Lake": lake_name,
-            "Source": input_source,
-            "Violation": "Algae Bloom Detected",
-            "Severity": "High",
-            "Detected Value": f"{metrics['algae']:.2f}% algae coverage",
-            "Recommended Action": "Collect water sample and inspect nutrient inflow",
-            "Status": "Pending"
-        })
-
-    if metrics["waste"] > waste_threshold:
-        alerts.append({
-            "Alert ID": f"LK-{int(time.time())}-W",
-            "Time": current_time,
-            "Lake": lake_name,
-            "Source": input_source,
-            "Violation": "Floating Waste Detected",
-            "Severity": "High",
-            "Detected Value": f"{metrics['waste']:.2f}% suspected waste coverage",
-            "Recommended Action": "Deploy cleanup team and identify waste source",
-            "Status": "Pending"
-        })
-
-    if metrics["murky"] > 30:
-        alerts.append({
-            "Alert ID": f"LK-{int(time.time())}-M",
-            "Time": current_time,
-            "Lake": lake_name,
-            "Source": input_source,
-            "Violation": "Sediment / Muddy Water Detected",
-            "Severity": "Medium",
-            "Detected Value": f"{metrics['murky']:.2f}% muddy coverage",
-            "Recommended Action": "Inspect nearby construction and soil erosion",
-            "Status": "Pending"
-        })
-
-    if encroachment_detected and encroachment_percent > encroachment_threshold:
-        alerts.append({
-            "Alert ID": f"LK-{int(time.time())}-E",
-            "Time": current_time,
-            "Lake": lake_name,
-            "Source": "Change Detection",
-            "Violation": "Possible Lake Encroachment",
-            "Severity": "High",
-            "Detected Value": f"{encroachment_percent:.2f}% water-area reduction",
-            "Recommended Action": "Verify land records and conduct field survey",
-            "Status": "Pending"
-        })
-
-    if sensor_score > 50:
-        alerts.append({
-            "Alert ID": f"LK-{int(time.time())}-S",
-            "Time": current_time,
-            "Lake": lake_name,
-            "Source": "IoT Anomaly Detection",
-            "Violation": "Abnormal Water-Quality Pattern",
-            "Severity": "High",
-            "Detected Value": f"Anomaly score: {sensor_score}",
-            "Recommended Action": "Validate sensors and investigate pollution source",
-            "Status": "Pending"
-        })
-
-    if ph_value < 6.5 or ph_value > 8.5:
-        alerts.append({
-            "Alert ID": f"LK-{int(time.time())}-PH",
-            "Time": current_time,
-            "Lake": lake_name,
-            "Source": "IoT Sensor",
-            "Violation": "Abnormal pH Level",
-            "Severity": "Medium",
-            "Detected Value": f"pH {ph_value}",
-            "Recommended Action": "Validate sensor and inspect lake",
-            "Status": "Pending"
-        })
-
-    if turbidity > 50:
-        alerts.append({
-            "Alert ID": f"LK-{int(time.time())}-T",
-            "Time": current_time,
-            "Lake": lake_name,
-            "Source": "IoT Sensor",
-            "Violation": "High Turbidity",
-            "Severity": "Medium",
-            "Detected Value": f"{turbidity} NTU",
-            "Recommended Action": "Check sediment inflow and pollution source",
-            "Status": "Pending"
-        })
-
-    if dissolved_oxygen < 4:
-        alerts.append({
-            "Alert ID": f"LK-{int(time.time())}-DO",
-            "Time": current_time,
-            "Lake": lake_name,
-            "Source": "IoT Sensor",
-            "Violation": "Low Dissolved Oxygen",
-            "Severity": "High",
-            "Detected Value": f"{dissolved_oxygen} mg/L",
-            "Recommended Action": "Check aquatic health and pollution source",
-            "Status": "Pending"
-        })
-
-    if not alerts:
-        alerts.append({
-            "Alert ID": f"LK-{int(time.time())}-N",
-            "Time": current_time,
-            "Lake": lake_name,
-            "Source": input_source,
-            "Violation": "No Major Violation Detected",
-            "Severity": "Low",
-            "Detected Value": "Lake appears normal",
-            "Recommended Action": "Continue routine monitoring",
-            "Status": "Pending"
-        })
-
-    st.session_state.alerts.extend(alerts)
-
-    # ---------------- Risk Score ----------------
-    waste_score = min(metrics["waste"] * 2, 100)
-    algae_score = min(metrics["algae"] * 2, 100)
-    encroachment_score = min(encroachment_percent * 3, 100)
-
-    risk_score = min(
-        round(
-            (0.30 * waste_score) +
-            (0.25 * algae_score) +
-            (0.20 * encroachment_score) +
-            (0.15 * sensor_score) +
-            (0.10 * 0),
-            1
-        ),
-        100
-    )
-
-    if risk_score >= 70:
-        risk_level = "HIGH RISK"
-    elif risk_score >= 40:
-        risk_level = "MEDIUM RISK"
+with tabs[1]:
+    if ref_img is None:
+        st.info("Upload an older reference image of the same lake and view to enable change detection.")
     else:
-        risk_level = "LOW RISK"
+        p, q, r = st.columns(3)
+        p.image(ref_img.resize(img.size), caption="Reference", use_container_width=True)
+        q.image(img, caption="Current", use_container_width=True)
+        r.image(overlay(img, [(lost_mask, (255, 0, 0))]), caption="Red = water lost", use_container_width=True)
+        st.metric("Water-area reduction", f"{enc_pct:.1f}%")
+        st.caption("Works best when both images are from the same camera position or satellite tile.")
 
-    # ---------------- Dashboard ----------------
-    st.header("📊 Advanced Lake Monitoring Dashboard")
+with tabs[2]:
+    for al in alerts:
+        text = (f"**{al['Violation']}** ({al['Severity']})  \n"
+                f"ID: {al['Alert ID']} | Source: {al['Source']}  \n"
+                f"Evidence: {al['Evidence']}  \nAction: {al['Recommended Action']}")
+        if al["Severity"] == "High":
+            st.error(text)
+        elif al["Severity"] == "Medium":
+            st.warning(text)
+        else:
+            st.success(text)
+    if st.button("💾 Save these alerts to case log"):
+        st.session_state.alerts.extend(alerts)
+        st.success("Saved.")
 
-    m1, m2, m3, m4 = st.columns(4)
+with tabs[3]:
+    s = st.columns(5)
+    s[0].metric("pH", ph)
+    s[1].metric("Turbidity", f"{turb} NTU")
+    s[2].metric("DO", f"{do} mg/L")
+    s[3].metric("Temp", f"{temp} °C")
+    s[4].metric("Level", f"{level}%")
+    st.progress(level / 100)
+    if sensor_issues:
+        for v, sev, val, act in sensor_issues:
+            st.warning(f"{v}: {val} → {act}")
+    else:
+        st.success("All sensor readings are within limits.")
+    st.caption("Sensor values are simulated for the prototype; real deployment would use IoT probes.")
 
-    m1.metric("AI Risk Score", f"{risk_score}/100", risk_level)
-    m2.metric("Algae Coverage", f"{metrics['algae']:.2f}%")
-    m3.metric("Waste Indicator", f"{metrics['waste']:.2f}%")
-    m4.metric("Active Alerts", len(alerts))
+with tabs[4]:
+    st.subheader("Authority verification and action")
+    if not st.session_state.alerts:
+        st.info("Save alerts from the Alerts tab first.")
+    else:
+        ids = [x["Alert ID"] for x in st.session_state.alerts]
+        sel = st.selectbox("Select alert", ids)
+        decision = st.selectbox("Decision", ["Verified", "Rejected (false alarm)", "Action Taken"])
+        officer = st.text_input("Officer name", "Lake Officer")
+        remarks = st.text_area("Remarks", "Field inspection scheduled.")
+        if st.button("Update case"):
+            st.session_state.cases.append({
+                "Case ID": f"CASE-{int(time.time())}", "Alert ID": sel, "Decision": decision,
+                "Officer": officer, "Remarks": remarks,
+                "Updated": datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
+            for x in st.session_state.alerts:
+                if x["Alert ID"] == sel:
+                    x["Status"] = decision
+            st.success("Case updated.")
+        st.dataframe(pd.DataFrame(st.session_state.alerts), use_container_width=True)
+        if st.session_state.cases:
+            st.subheader("Case log")
+            st.dataframe(pd.DataFrame(st.session_state.cases), use_container_width=True)
 
-    m5, m6, m7, m8 = st.columns(4)
+with tabs[5]:
+    st.markdown(f"**Lake:** {lake_name}  \n**Location:** {location} ({latitude}, {longitude})  \n"
+                f"**Source:** {source}  \n**Risk:** {risk}/100 ({level_txt})  \n"
+                f"**Generated:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    st.map(pd.DataFrame({"lat": [latitude], "lon": [longitude]}), zoom=12)
+    report = pd.DataFrame(st.session_state.alerts + alerts)
+    st.download_button("⬇️ Download enforcement report (CSV)", report.to_csv(index=False).encode(),
+                       file_name=f"lake_report_{int(time.time())}.csv", mime="text/csv")
 
-    m5.metric("Lake Area Pixels", metrics["lake_area"])
-    m6.metric("Encroachment Change", f"{encroachment_percent:.2f}%")
-    m7.metric("IoT Anomaly Score", sensor_score)
-    m8.metric("Turbidity", f"{turbidity} NTU")
+with tabs[6]:
+    st.markdown("""
+**Pipeline:** Image (drone / CCTV / satellite) → water-region estimation → algae, muddy-water and
+floating-object analysis → optional reference comparison for encroachment → sensor rules →
+weighted risk score → evidence-based alert → authority verification → action and case log → report.
 
-    # ---------------- Tabs ----------------
-    tab1, tab2, tab3, tab4, tab5 = st.tabs([
-        "🔍 Lake AI Analysis",
-        "🏗️ Encroachment Detection",
-        "🚨 Enforcement Alerts",
-        "📡 IoT Monitoring",
-        "📄 Reports & Cases"
-    ])
+**Risk score:** 30% floating waste, 25% algae, 20% encroachment, 15% muddy water, 10% sensor issues.
 
-    # ---------------- Tab 1 ----------------
-    with tab1:
-
-        col1, col2, col3 = st.columns(3)
-
-        with col1:
-            st.subheader("📸 Current Lake Image")
-            st.image(current_image, use_container_width=True)
-
-        with col2:
-            st.subheader("💧 Detected Lake Region")
-            st.image(lake_mask, use_container_width=True)
-
-        with col3:
-            st.subheader("🧠 AI Violation Overlay")
-
-            overlay = current_array.copy()
-
-            r = current_array[:, :, 0].astype(int)
-            g = current_array[:, :, 1].astype(int)
-            b = current_array[:, :, 2].astype(int)
-            gray = cv2.cvtColor(current_array, cv2.COLOR_RGB2GRAY)
-
-            algae_mask = (g > r + 20) & (g > b + 20) & (lake_mask > 0)
-            waste_mask = (gray < 70) & (lake_mask > 0)
-
-            overlay[algae_mask] = [255, 0, 0]
-            overlay[waste_mask] = [0, 0, 255]
-
-            st.image(overlay, use_container_width=True)
-            st.caption("Red = algae | Blue = suspected waste")
-
-        st.subheader("📈 Environmental Analysis")
-
-        chart_data = pd.DataFrame({
-            "Indicator": [
-                "Algae Coverage",
-                "Waste Indicator",
-                "Muddy Coverage",
-                "Encroachment Change",
-                "IoT Anomaly Score"
-            ],
-            "Value": [
-                round(metrics["algae"], 2),
-                round(metrics["waste"], 2),
-                round(metrics["murky"], 2),
-                round(encroachment_percent, 2),
-                sensor_score
-            ]
-        })
-
-        st.bar_chart(chart_data.set_index("Indicator"))
-
-    # ---------------- Tab 2 ----------------
-    with tab2:
-
-        st.subheader("🏗️ Encroachment and Change Detection")
+**Limitations (be honest in your seminar):** this prototype uses colour and texture image processing,
+not a trained deep-learning model, and sensor data is simulated. Alerts are *suspected* violations
+that need human verification. Production system: YOLOv8 trained on floating-waste datasets,
+segmentation models for the lake boundary, satellite NDWI for encroachment, and real IoT sensors.
+""")
