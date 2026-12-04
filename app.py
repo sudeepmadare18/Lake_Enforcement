@@ -307,6 +307,41 @@ sensor_vals = [ph, turb, do, temp]
 sensor_score, hist, sensor_method = sensor_anomaly(sensor_vals)
 rules = []
 if ph < 6.5 or ph > 8.5:
-    rules.append(("Abnormal pH", "Medium", f"pH {ph} (normal 6.5-8.5)", "Validate sensor; inspect for discharge"))
+    rules.append((
+        "Abnormal pH",
+        "Medium",
+        f"pH {ph} (normal 6.5-8.5)",
+        "Validate sensor; inspect for discharge"
+    ))
+
 if turb > 50:
-    rules.append(("High Turbidity", "Medium", f"{turb} NTU (limit 50)",
+    rules.append((
+        "High Turbidity",
+        "Medium",
+        f"{turb} NTU (limit 50)",
+        "Check sediment inflow and runoff"
+    ))
+
+if do < 4:
+    rules.append((
+        "Low Dissolved Oxygen",
+        "High",
+        f"{do} mg/L (min 4)",
+        "Check sewage or organic pollution"
+    ))
+
+if temp > 35:
+    rules.append((
+        "High Water Temperature",
+        "Medium",
+        f"{temp} C",
+        "Monitor algal growth risk"
+    ))
+
+if level < 30:
+    rules.append((
+        "Low Water Level",
+        "Medium",
+        f"{level}%",
+        "Check illegal drainage or extraction"
+    ))
